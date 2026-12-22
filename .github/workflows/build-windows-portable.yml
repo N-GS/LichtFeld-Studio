@@ -1,0 +1,130 @@
+# Builds a portable Windows package of LichtFeld Studio on GitHub's machines.
+# Based on the project's own .github/workflows/nightly.yml.
+# Run it from: Actions tab > Build Windows portable > Run workflow
+
+name: Build Windows portable
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Release tag, branch or commit to build
+        required: true
+        default: v0.5.4.3
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\..\vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}\..\vcpkg-downloads
+      VCPKG_BUILD_TYPE: release
+      CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8'
+      VCVARS: 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat'
+      BUILD_DIR: b
+
+    steps:
+      - name: Check out LichtFeld Studio
+        uses: actions/checkout@v7
+        with:
+          repository: MrNeRF/LichtFeld-Studio
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install CUDA 12.8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          Invoke-WebRequest https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList '-y -s -accepteula -toolkit -override -noDisplayDriver' -Wait
+          Remove-Item $installer
+          if (-not (Test-Path "$env:CUDA_PATH\bin\nvcc.exe")) { throw 'CUDA 12.8 did not install.' }
+          "CUDA_PATH_V12_8=$env:CUDA_PATH" >> $env:GITHUB_ENV
+          "$env:CUDA_PATH\bin" >> $env:GITHUB_PATH
+
+      - name: Normalize vcpkg paths
+        shell: pwsh
+        run: |
+          "VCPKG_ROOT=$([System.IO.Path]::GetFullPath($env:VCPKG_ROOT))" >> $env:GITHUB_ENV
+          "VCPKG_DOWNLOADS=$([System.IO.Path]::GetFullPath($env:VCPKG_DOWNLOADS))" >> $env:GITHUB_ENV
+
+      - name: Set up vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS | Out-Null
+          if (Test-Path .github/vcpkg-downloads) {
+            Copy-Item .github/vcpkg-downloads/*.patch $env:VCPKG_DOWNLOADS -Force
+          }
+
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: deps-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+
+      - name: Configure and build dependencies
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          rem The Visual Studio prompt can replace VCPKG_ROOT with its bundled copy.
+          for %%I in ("%GITHUB_WORKSPACE%\..\vcpkg") do set "VCPKG_ROOT=%%~fI"
+          cmake -B %BUILD_DIR% -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF
+
+      # Saved before compiling, so a later failure does not lose the slow part.
+      - name: Save built dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          set "PATH=%CD%\%BUILD_DIR%;%CD%\%BUILD_DIR%\vcpkg_installed\x64-windows\bin;%PATH%"
+          cmake --build %BUILD_DIR% -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          cmake --install %BUILD_DIR% --prefix dist || exit /b 1
+          if not exist dist\LichtFeld-Studio.exe (
+            echo LichtFeld-Studio.exe is missing from the package.
+            exit /b 1
+          )
+
+      - name: Upload the finished program
+        uses: actions/upload-artifact@v7
+        with:
+          name: LichtFeld-Studio-windows
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload logs if something failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            ${{ env.BUILD_DIR }}/vcpkg-manifest-install.log
+            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/issue_body.md
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/blds/**/*.log
